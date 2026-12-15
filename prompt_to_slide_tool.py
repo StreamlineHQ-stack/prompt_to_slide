@@ -1,28 +1,19 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import tempfile
 
+from PIL import Image
 import streamlit as st
 
-from recommendations_mode import EFFECT_PRESETS, GoalEffect, generate_recommended_specs
-from slide_spec import PlacementPreset, SlideSpec, render_slide_pil, slide_to_png_bytes
-from user_mode import generate_user_specs
+from nano_banana_backdrop import generate_slide_backdrop
+from slide_spec import PlacementPreset, _fit_and_paste, _hex_to_rgb, slide_to_png_bytes
 
 PLACEMENT_OPTIONS: list[PlacementPreset] = [
     "center_stack",
     "image_left_text_right",
     "image_right_text_left",
     "top_image_bottom_text",
-]
-
-MOTION_OPTIONS: list[str] = [
-    "none",
-    "smooth_fade_up",
-    "kinetic_pop",
-    "stagger_reveal",
-    "hard_cut_zoom",
 ]
 
 
@@ -36,139 +27,158 @@ def _save_upload_to_temp(uploaded_file: st.runtime.uploaded_file_manager.Uploade
     return str(target)
 
 
-def main() -> None:
-    st.set_page_config(page_title="Prompt-to-Slide Tool (Pillow)", layout="wide")
-    st.title("Prompt-to-Slide Generator")
-    st.caption("Dedicated Recommendations Mode and User Mode modules wired to Pillow rendering.")
+def _render_visual_only_slide(
+    slide_number: int,
+    bg_color: str = "#111827",
+    accent_color: str = "#F59E0B",
+    bg_image_path: str = "",
+    fg_image_path: str = "",
+    placement: PlacementPreset = "center_stack",
+    width: int = 1080,
+    height: int = 1350,
+) -> Image.Image:
+    """Renders the text-free visual slide/backdrop base for inspection prior to content insertion."""
+    bg_rgb = _hex_to_rgb(bg_color, (17, 24, 39))
+    canvas = Image.new("RGBA", (width, height), (*bg_rgb, 255))
 
-    if "deck_specs" not in st.session_state:
-        st.session_state.deck_specs = []
+    if bg_image_path:
+        _fit_and_paste(canvas, bg_image_path, (0, 0, width, height), cover=True)
+
+    pad = 80
+    content_top = 140
+    content_bottom = height - 80
+
+    if placement == "image_left_text_right":
+        img_box = (pad, content_top + 40, width // 2 - 20, content_bottom - 40)
+    elif placement == "image_right_text_left":
+        img_box = (width // 2 + 20, content_top + 40, width - pad, content_bottom - 40)
+    elif placement == "top_image_bottom_text":
+        img_box = (pad, content_top, width - pad, content_top + 420)
+    else:
+        img_box = (pad + 120, content_top, width - pad - 120, content_top + 360)
+
+    if fg_image_path and Path(fg_image_path).exists():
+        _fit_and_paste(canvas, fg_image_path, img_box, cover=False)
+
+    return canvas.convert("RGB")
+
+
+def main() -> None:
+    st.set_page_config(page_title="Prompt-to-Slide: Step 1 Visuals", layout="wide")
+    st.title("Prompt-to-Slide — Step 1: Visual Slide & Backdrop")
+    st.caption("Build and inspect clean visual bases first before content generation or placement.")
+
+    if "visual_slides" not in st.session_state:
+        st.session_state.visual_slides = []
+    if "visual_gen_id" not in st.session_state:
+        st.session_state.visual_gen_id = 0
+    if "visuals_approved" not in st.session_state:
+        st.session_state.visuals_approved = False
 
     with st.sidebar:
-        st.header("Mode & Controls")
-        recommendations_enabled = st.toggle(
-            "Recommendations Mode",
-            value=True,
-            help="ON: uses recommendations_mode.py. OFF: uses user_mode.py strictly.",
-        )
+        st.header("Visual Base Controls")
         slide_count = st.slider("Number of Slides", min_value=1, max_value=10, value=4)
+        visual_source = st.selectbox(
+            "Backdrop Source",
+            options=["Nano Banana Scene", "Solid Color", "Uploaded Background"],
+            index=0,
+        )
+        aspect_ratio = st.selectbox("Aspect Ratio", options=["3:4", "1:1", "9:16", "16:9"], index=0)
+        default_bg = st.color_picker("Base / Fallback Color", value="#0F172A")
+        default_accent = st.color_picker("Accent Color", value="#F59E0B")
+        default_placement = st.selectbox("Visual Zone Preset", options=PLACEMENT_OPTIONS, index=0)
 
         st.divider()
-        st.subheader("Media Uploads (Optional)")
+        st.subheader("Optional Image Files")
         bg_upload = st.file_uploader("Background Image", type=["png", "jpg", "jpeg", "webp"])
-        fg_upload = st.file_uploader("Foreground Image / Asset", type=["png", "jpg", "jpeg", "webp"])
+        fg_upload = st.file_uploader("Foreground Asset", type=["png", "jpg", "jpeg", "webp"])
 
-        st.divider()
-        if recommendations_enabled:
-            st.subheader("Recommendations Mode Controls")
-            selected_goal: GoalEffect = st.selectbox(
-                "Target Effect",
-                options=list(EFFECT_PRESETS.keys()),
-                format_func=lambda k: EFFECT_PRESETS[k]["label"],
-            )  # type: ignore[assignment]
-            st.info(EFFECT_PRESETS[selected_goal]["advice"])
-            user_bg = "#111827"
-            user_text = "#F9FAFB"
-            user_accent = "#F59E0B"
-            user_placement: PlacementPreset = "center_stack"
-            user_motion = "none"
-        else:
-            st.subheader("User Mode Controls")
-            selected_goal = "persuasion"
-            user_bg = st.color_picker("Background Color", value="#111827")
-            user_text = st.color_picker("Text Color", value="#F9FAFB")
-            user_accent = st.color_picker("Accent Color", value="#F59E0B")
-            user_placement = st.selectbox("Content & Image Placement", options=PLACEMENT_OPTIONS)  # type: ignore[assignment]
-            user_motion = st.selectbox("Motion Tag (for export)", options=MOTION_OPTIONS)
-
-    prompt = st.text_area(
-        "Describe your carousel slides or paste raw copy",
-        height=140,
-        placeholder="Example: Why most coaches lose leads in DMs. Reply fast with a clear next step. Show a simple 3-step booking flow. End with a low-friction call to action.",
+    scene_prompt = st.text_input(
+        "Custom Scene Prompt (for Nano Banana)",
+        value="a dark sky with twinkling stars",
+        placeholder="Example: a dark sky with twinkling stars, deep midnight blue and purple",
+        disabled=(visual_source != "Nano Banana Scene"),
     )
 
-    if st.button("Generate Slide Deck", type="primary"):
-        bg_path = _save_upload_to_temp(bg_upload)
+    if st.button("Generate Visual Slides", type="primary"):
+        st.session_state.visual_gen_id += 1
+        st.session_state.visuals_approved = False
+
+        uploaded_bg_path = _save_upload_to_temp(bg_upload)
         fg_path = _save_upload_to_temp(fg_upload)
 
-        if recommendations_enabled:
-            st.session_state.deck_specs = generate_recommended_specs(
-                prompt=prompt,
-                slide_count=slide_count,
-                goal_effect=selected_goal,
-                bg_image_path=bg_path,
-                fg_image_path=fg_path,
-            )
-        else:
-            st.session_state.deck_specs = generate_user_specs(
-                prompt=prompt,
-                slide_count=slide_count,
-                bg_color=user_bg,
-                text_color=user_text,
-                accent_color=user_accent,
-                placement=user_placement,
-                motion_effect=user_motion,
-                bg_image_path=bg_path,
-                fg_image_path=fg_path,
+        nb_bg_path = ""
+        nb_source = "none"
+        if visual_source == "Nano Banana Scene" and scene_prompt.strip():
+            nb_bg_path, nb_source = generate_slide_backdrop(
+                scene_description=scene_prompt.strip(),
+                aspect_ratio=aspect_ratio,
+                allow_local_fallback=True,
             )
 
-    deck: list[SlideSpec] = st.session_state.deck_specs
-    if not deck:
-        st.write("Enter a prompt and click **Generate Slide Deck** to build your slides.")
+        active_bg_path = (
+            uploaded_bg_path
+            if visual_source == "Uploaded Background"
+            else (nb_bg_path if visual_source == "Nano Banana Scene" else "")
+        )
+
+        slides = []
+        for idx in range(1, slide_count + 1):
+            slides.append(
+                {
+                    "slide_number": idx,
+                    "visual_source": visual_source,
+                    "backdrop_source_used": nb_source if visual_source == "Nano Banana Scene" else visual_source.lower(),
+                    "scene_prompt": scene_prompt.strip() if visual_source == "Nano Banana Scene" else "",
+                    "aspect_ratio": aspect_ratio,
+                    "bg_color": default_bg,
+                    "accent_color": default_accent,
+                    "bg_image_path": active_bg_path,
+                    "fg_image_path": fg_path,
+                    "placement": default_placement,
+                }
+            )
+        st.session_state.visual_slides = slides
+
+    slides = st.session_state.visual_slides
+    if not slides:
+        st.info("Configure your backdrop or scene prompt and click **Generate Visual Slides** to inspect the visual layer.")
         return
 
+    gen_id = st.session_state.visual_gen_id
     st.divider()
-    st.subheader("Slide Editor & Pillow Preview")
+    st.subheader("Step 1 Visual Preview (Text-Free)")
 
-    for idx, spec in enumerate(deck):
-        with st.expander(f"Slide {spec.slide_number}: {spec.headline}", expanded=(idx == 0)):
-            col_form, col_preview = st.columns([1.15, 0.85])
-
-            with col_form:
-                spec.headline = st.text_input("Headline", value=spec.headline, key=f"hl_{idx}")
-                spec.body = st.text_area("Body Copy", value=spec.body, height=90, key=f"bd_{idx}")
-
-                c1, c2, c3 = st.columns(3)
-                with c1:
-                    spec.bg_color = st.color_picker("BG Color", value=spec.bg_color, key=f"bg_{idx}")
-                with c2:
-                    spec.text_color = st.color_picker("Text Color", value=spec.text_color, key=f"tx_{idx}")
-                with c3:
-                    spec.accent_color = st.color_picker("Accent Color", value=spec.accent_color, key=f"ac_{idx}")
-
-                c4, c5 = st.columns(2)
-                with c4:
-                    p_index = PLACEMENT_OPTIONS.index(spec.placement) if spec.placement in PLACEMENT_OPTIONS else 0
-                    spec.placement = st.selectbox(
-                        "Placement",
-                        options=PLACEMENT_OPTIONS,
-                        index=p_index,
-                        key=f"pl_{idx}",
-                    )  # type: ignore[assignment]
-                with c5:
-                    spec.highlight_phrase = st.text_input(
-                        "Highlight Phrase",
-                        value=spec.highlight_phrase,
-                        key=f"hp_{idx}",
-                    )
-
-                if recommendations_enabled and spec.advisory_notes:
-                    st.caption("Recommendations applied:")
-                    for note in spec.advisory_notes:
-                        st.markdown(f"- {note}")
-
-            with col_preview:
-                rendered_img = render_slide_pil(spec)
-                st.image(
-                    slide_to_png_bytes(rendered_img),
-                    caption=f"Slide {spec.slide_number} ({spec.placement})",
-                    use_container_width=True,
+    for i, item in enumerate(slides):
+        with st.expander(f"Slide {item['slide_number']} Visual ({item['backdrop_source_used']})", expanded=(i == 0)):
+            col_ctrl, col_img = st.columns([1.1, 0.9])
+            with col_ctrl:
+                item["bg_color"] = st.color_picker("BG Color", value=item["bg_color"], key=f"v_bg_{gen_id}_{i}")
+                item["accent_color"] = st.color_picker("Accent Color", value=item["accent_color"], key=f"v_ac_{gen_id}_{i}")
+                p_idx = PLACEMENT_OPTIONS.index(item["placement"]) if item["placement"] in PLACEMENT_OPTIONS else 0
+                item["placement"] = st.selectbox(
+                    "Visual Zone",
+                    options=PLACEMENT_OPTIONS,
+                    index=p_idx,
+                    key=f"v_pl_{gen_id}_{i}",
                 )
+                if item["bg_image_path"]:
+                    st.caption(f"Backdrop path: `{item['bg_image_path']}`")
+            with col_img:
+                vis_img = _render_visual_only_slide(
+                    slide_number=item["slide_number"],
+                    bg_color=item["bg_color"],
+                    accent_color=item["accent_color"],
+                    bg_image_path=item["bg_image_path"],
+                    fg_image_path=item["fg_image_path"],
+                    placement=item["placement"],
+                )
+                st.image(slide_to_png_bytes(vis_img), caption=f"Slide {item['slide_number']} Visual Base", use_container_width=True)
 
     st.divider()
-    st.subheader("Export Deck Spec JSON (for Carousel Engine & Junior Agent)")
-    exported_payload = [s.to_dict() for s in deck]
-    st.code(json.dumps(exported_payload, indent=2), language="json")
+    if st.button("Approve Visual Bases for Content Step"):
+        st.session_state.visuals_approved = True
+        st.success("Visual bases approved and stored in `st.session_state.visual_slides`—ready for content generation & placement next.")
 
 
 if __name__ == "__main__":
